@@ -27,6 +27,13 @@ GROUPS = ("A", "B")
 
 
 @dataclass
+class PlantRecord:
+    id: int
+    species: str
+    created_at: str
+
+
+@dataclass
 class GardenState:
     width: int
     height: int
@@ -34,6 +41,8 @@ class GardenState:
     gates: dict[str, tuple[int, int]]
     owner: dict[tuple[int, int], Optional[str]]
     plants: dict[tuple[int, int], str] = field(default_factory=dict)
+    plant_records: dict[tuple[int, int], PlantRecord] = field(default_factory=dict)
+    plants_by_id: dict[int, PlantRecord] = field(default_factory=dict)
 
 
 def load_state(conn: sqlite3.Connection) -> GardenState:
@@ -49,8 +58,15 @@ def load_state(conn: sqlite3.Connection) -> GardenState:
     for row in conn.execute("SELECT x, y, owner FROM cells"):
         owner[(row["x"], row["y"])] = row["owner"]
     plants: dict[tuple[int, int], str] = {}
-    for row in conn.execute("SELECT x, y, species FROM plants"):
+    plant_records: dict[tuple[int, int], PlantRecord] = {}
+    plants_by_id: dict[int, PlantRecord] = {}
+    for row in conn.execute("SELECT id, x, y, species, created_at FROM plants"):
         plants[(row["x"], row["y"])] = row["species"]
+        record = PlantRecord(
+            id=row["id"], species=row["species"], created_at=row["created_at"]
+        )
+        plant_records[(row["x"], row["y"])] = record
+        plants_by_id[row["id"]] = record
     return GardenState(
         width=garden["width"],
         height=garden["height"],
@@ -58,6 +74,8 @@ def load_state(conn: sqlite3.Connection) -> GardenState:
         gates=gates,
         owner=owner,
         plants=plants,
+        plant_records=plant_records,
+        plants_by_id=plants_by_id,
     )
 
 

@@ -54,9 +54,44 @@ CREATE TABLE IF NOT EXISTS orders (
     created_at     TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS transplant_batches (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id             TEXT NOT NULL CHECK (group_id IN ('A', 'B')),
+    status               TEXT NOT NULL CHECK (status IN ('accepted', 'partial', 'rejected')),
+    applied_count        INTEGER NOT NULL,
+    held_count           INTEGER NOT NULL,
+    applied              TEXT NOT NULL DEFAULT '[]',
+    held                 TEXT NOT NULL DEFAULT '[]',
+    note                 TEXT,
+    state_version_before INTEGER NOT NULL,
+    state_version_after  INTEGER NOT NULL,
+    created_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transplant_items (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id         INTEGER NOT NULL REFERENCES transplant_batches(id),
+    plant_id         INTEGER NOT NULL,
+    from_x           INTEGER NOT NULL,
+    from_y           INTEGER NOT NULL,
+    to_x             INTEGER NOT NULL,
+    to_y             INTEGER NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('applied', 'held')),
+    component        INTEGER NOT NULL,
+    species          TEXT,
+    plant_created_at TEXT,
+    reasons          TEXT NOT NULL DEFAULT '[]'
+);
+
 CREATE INDEX IF NOT EXISTS idx_cells_owner ON cells(owner);
 CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(id DESC);
 CREATE INDEX IF NOT EXISTS idx_plants_position ON plants(x, y);
+CREATE INDEX IF NOT EXISTS idx_transplant_batches_created
+    ON transplant_batches(id DESC);
+CREATE INDEX IF NOT EXISTS idx_transplant_batches_group
+    ON transplant_batches(group_id);
+CREATE INDEX IF NOT EXISTS idx_transplant_items_batch
+    ON transplant_items(batch_id);
 """
 
 

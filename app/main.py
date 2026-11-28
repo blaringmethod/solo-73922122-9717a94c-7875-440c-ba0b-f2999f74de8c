@@ -22,7 +22,14 @@ from .exchange import (
     apply_exchange,
     evaluate_order,
     load_state,
+    _dedupe,
     _reachable,
+)
+from .transplant import (
+    MAX_ITEMS as MAX_TRANSPLANT_ITEMS,
+    TransplantItemInput,
+    apply_batch,
+    evaluate_batch,
 )
 
 MAX_SIDE = 200
@@ -87,6 +94,36 @@ class ExchangeResult(BaseModel):
     state_version: int
 
 
+class TransplantItem(BaseModel):
+    plant_id: int = Field(..., ge=1, description="植株编号（plants.id）")
+    from_cell: Cell = Field(..., description="原格：补录前植株登记所在格")
+    to_cell: Cell = Field(..., description="目标格：实际移入的格")
+
+
+class TransplantCreate(BaseModel):
+    group: Literal["A", "B"] = Field(..., description="所选小组，全批同属一组")
+    items: list[TransplantItem] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_TRANSPLANT_ITEMS,
+        description="至多 100 株；编号、原格、目标格各自不得重复",
+    )
+    note: Optional[str] = None
+
+
+class TransplantResult(BaseModel):
+    batch_id: int
+    group: Literal["A", "B"]
+    status: Literal["accepted", "partial", "rejected"]
+    applied_count: int
+    held_count: int
+    applied: list[dict]
+    held: list[dict]
+    reasons: list[str]
+    state_version_before: int
+    state_version_after: int
+
+
 # --------------------------------------------------------------------------
 # 演示数据
 # --------------------------------------------------------------------------
@@ -122,7 +159,10 @@ def _demo_cells() -> tuple[list[dict], list[dict]]:
 
 def seed_demo(conn: sqlite3.Connection) -> None:
     """清空并写入演示园地：A 居左、B 居右，园门为各自边界上的公共格。"""
-    for table in ("plants", "orders", "cells", "groups", "garden"):
+    for table in (
+        "transplant_items", "transplant_batches", "plants", "orders",
+        "cells", "groups", "garden",
+    ):
         conn.execute(f"DELETE FROM {table}")
     conn.execute(
         "INSERT INTO garden (id, width, height, version, created_at) "
@@ -177,9 +217,13 @@ app = FastAPI(
         "两组各有园门格。换地单须由两组交出等量格位；园门格、种有多年生植株的格位、"
         "不属于交出方的格位不能换。办结后每组必须能从自家园门，只经本组共边相邻格，"
         "走到本组每一格。每单按落库瞬间的地界和植株登记判定，其他换地单改动任何"
-        "格位都会重新做全图走通检查。"
+        "格位都会重新做全图走通检查。\n\n"
+        "另提供批量补录移栽回执：园务员选 A 或 B 组，填报至多 100 株的编号、"
+        "原格与目标格；相连的移栽（一株要移入另一株报的原格）成链或成环整组办理，"
+        "受阻则整组搁置、其余照常入账。补录只移动植株、不改地块归属，"
+        "植株编号、品种与登记时间保持不变。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -264,7 +308,10 @@ def create_garden(body: GardenCreate):
                 raise HTTPException(
                     409, "园地已存在；重建请传 replace=true（植株与订单将清空）"
                 )
-            for table in ("plants", "orders", "cells", "groups", "garden"):
+            for table in (
+                "transplant_items", "transplant_batches", "plants", "orders",
+                "cells", "groups", "garden",
+            ):
                 conn.execute(f"DELETE FROM {table}")
         conn.execute(
             "INSERT INTO garden (id, width, height, version, created_at) "
@@ -530,6 +577,165 @@ def preview_exchange(body: ExchangeCreate):
         "reasons": reasons,
         "state_version": state.version,
     }
+
+
+# --------------------------------------------------------------------------
+# 批量补录移栽回执
+# --------------------------------------------------------------------------
+
+
+def _transplant_inputs(body: TransplantCreate) -> list[TransplantItemInput]:
+    return [
+        TransplantItemInput(
+            plant_id=item.plant_id,
+            from_cell=(item.from_cell.x, item.from_cell.y),
+            to_cell=(item.to_cell.x, item.to_cell.y),
+        )
+        for item in body.items
+    ]
+
+
+@app.post(
+    "/api/transplants",
+    status_code=201,
+    response_model=TransplantResult,
+    tags=["补录"],
+    summary="批量补录移栽回执（按组链/环整组办理，互不相连的照常入账）",
+)
+def create_transplants(body: TransplantCreate):
+    items = _transplant_inputs(body)
+    with db.transaction() as conn:
+        garden = conn.execute("SELECT 1 FROM garden WHERE id = 1").fetchone()
+        if garden is None:
+            raise HTTPException(404, "园地尚未建立")
+        # 写锁内读取最新地界与植株登记：判定严格按落库瞬间的状态进行。
+        state = load_state(conn)
+        outcome = apply_batch(conn, state, body.group, items, body.note)
+        # apply_batch 抛出的任何异常都会让 transaction() 回滚，本批改动不落库。
+    return TransplantResult(
+        batch_id=outcome.batch_id,
+        group=outcome.group,
+        status=outcome.status,
+        applied_count=len(outcome.applied),
+        held_count=len(outcome.held),
+        applied=outcome.applied,
+        held=outcome.held,
+        reasons=outcome.reasons,
+        state_version_before=outcome.state_version_before,
+        state_version_after=outcome.state_version_after,
+    )
+
+
+@app.post(
+    "/api/transplants/preview",
+    tags=["补录"],
+    summary="只核对不落库（规则同正式补录）",
+)
+def preview_transplants(body: TransplantCreate):
+    items = _transplant_inputs(body)
+    conn = db.connect()
+    try:
+        state = load_state(conn)
+    finally:
+        conn.close()
+    comps, own, batch_reasons = evaluate_batch(state, body.group, items)
+    held = [
+        {
+            "index": i + 1,
+            "plant_id": item.plant_id,
+            "from_cell": {"x": item.from_cell[0], "y": item.from_cell[1]},
+            "to_cell": {"x": item.to_cell[0], "y": item.to_cell[1]},
+            "reasons": _dedupe(own[i] + batch_reasons),
+        }
+        for i, item in enumerate(items)
+        if own[i] or batch_reasons
+    ]
+    return {
+        "would_accept": not held,
+        "components": [
+            {"members": [i + 1 for i in comp]} for comp in comps
+        ],
+        "held": held,
+        "reasons": _dedupe(
+            batch_reasons
+            + [r for i in sorted(own) if own[i] for r in own[i]]
+        ),
+        "state_version": state.version,
+    }
+
+
+def _transplant_batch_row(row: sqlite3.Row) -> dict:
+    return {
+        "batch_id": row["id"],
+        "group": row["group_id"],
+        "status": row["status"],
+        "applied_count": row["applied_count"],
+        "held_count": row["held_count"],
+        "applied": json.loads(row["applied"]),
+        "held": json.loads(row["held"]),
+        "note": row["note"],
+        "state_version_before": row["state_version_before"],
+        "state_version_after": row["state_version_after"],
+        "created_at": row["created_at"],
+    }
+
+
+@app.get("/api/transplants", tags=["补录"], summary="补录批次列表")
+def list_transplants(
+    limit: int = Query(20, ge=1, le=200),
+    group: Optional[Literal["A", "B"]] = None,
+    status: Optional[Literal["accepted", "partial", "rejected"]] = None,
+):
+    clauses: list[str] = []
+    params: list = []
+    if group:
+        clauses.append("group_id = ?")
+        params.append(group)
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    conn = db.connect()
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM transplant_batches {where}ORDER BY id DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+    finally:
+        conn.close()
+    return {"count": len(rows), "batches": [_transplant_batch_row(r) for r in rows]}
+
+
+@app.get("/api/transplants/{batch_id}", tags=["补录"], summary="补录批次详情（逐株）")
+def get_transplant_batch(batch_id: int):
+    conn = db.connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM transplant_batches WHERE id = ?", (batch_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "补录批次不存在")
+        items = conn.execute(
+            "SELECT * FROM transplant_items WHERE batch_id = ? ORDER BY id",
+            (batch_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    body = _transplant_batch_row(row)
+    body["items"] = [
+        {
+            "plant_id": item["plant_id"],
+            "from_cell": {"x": item["from_x"], "y": item["from_y"]},
+            "to_cell": {"x": item["to_x"], "y": item["to_y"]},
+            "status": item["status"],
+            "component": item["component"],
+            "species": item["species"],
+            "plant_created_at": item["plant_created_at"],
+            "reasons": json.loads(item["reasons"]),
+        }
+        for item in items
+    ]
+    return body
 
 
 # --------------------------------------------------------------------------
