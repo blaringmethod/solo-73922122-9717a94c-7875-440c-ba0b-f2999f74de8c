@@ -1,0 +1,14 @@
+services:
+  garden:
+    build: .
+    container_name: community-garden
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_PATH: /data/garden.db
+    volumes:
+      - garden-data:/data
+    restart: unless-stopped
+
+volumes:
+  garden-data:
